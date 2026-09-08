@@ -1035,7 +1035,8 @@
           <i class="fa-solid fa-play text-2xl"></i>
           <span data-i18n="startBeat">开始节拍</span>
         </button>
-        <p id="audioUnlockHint" class="audio-unlock-hint" hidden data-i18n="audioUnlockHint">点击页面任意位置以激活声音</p>
+        <p id="audioUnlockHint" class="audio-unlock-hint" hidden data-i18n="audioUnlockHint">请点击开始以开启声音</p>
+        <p id="audioIosHint" class="audio-unlock-hint" hidden data-i18n="audioIosHint">iPhone 请关闭侧面静音拨片，并用侧键调高音量</p>
       </div>
 
     </section>
@@ -1180,7 +1181,8 @@
         subdivAdvanced: '高级细分节奏',
         volumeLabel: '音量',
         startBeat: '开始节拍',
-        audioUnlockHint: '点击页面任意位置以激活声音',
+        audioUnlockHint: '请点击开始以开启声音',
+        audioIosHint: 'iPhone 请关闭侧面静音拨片，并用侧键调高音量',
         stop: '停止',
         seqTitle: '自定义小节链排练',
         seqDesc: '设置不同乐段，小节数到达后自动切换 BPM 与拍号',
@@ -1263,7 +1265,8 @@
         subdivAdvanced: 'Advanced Subdivision',
         volumeLabel: 'Volume',
         startBeat: 'Start',
-        audioUnlockHint: 'Tap anywhere to enable sound',
+        audioUnlockHint: 'Tap Start to enable sound',
+        audioIosHint: 'On iPhone, turn off the Silent switch and raise volume with the side buttons',
         stop: 'Stop',
         seqTitle: 'Custom Bar Chain Practice',
         seqDesc: 'Define sections that auto-switch BPM and time signature',
@@ -1514,7 +1517,7 @@ const VOICE_WAV_B64 = {
       const dataSize = frames * 2;
       const bytes = new Uint8Array(44 + dataSize);
       const view = new DataView(bytes.buffer);
-      const writeStr = (o, s) => {
+      function writeStr(o, s) {
         for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i);
       };
       writeStr(0, 'RIFF');
@@ -1705,6 +1708,46 @@ const VOICE_WAV_B64 = {
       step.subdivs = stepSubdivs(step);
     }
 
+    function isAppleTouch() {
+      return /iPad|iPhone|iPod/.test(navigator.userAgent)
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function wavBytesToDataUri(bytes) {
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return 'data:audio/wav;base64,' + btoa(bin);
+    }
+
+    function startAudioNode(node, time) {
+      if (typeof node.start === 'function') node.start(time);
+      else if (typeof node.noteOn === 'function') node.noteOn(time);
+    }
+
+    function stopAudioNode(node, time) {
+      if (typeof node.stop === 'function') node.stop(time);
+      else if (typeof node.noteOff === 'function') node.noteOff(time);
+    }
+
+    let iosHtmlAudio = null;
+    function unlockHtmlAudio() {
+      try {
+        if (!iosHtmlAudio) {
+          iosHtmlAudio = new Audio(wavBytesToDataUri(makeClickWavBytes(880, 0.05, 'sine')));
+          iosHtmlAudio.setAttribute('playsinline', 'true');
+          iosHtmlAudio.setAttribute('webkit-playsinline', 'true');
+          iosHtmlAudio.preload = 'auto';
+        }
+        iosHtmlAudio.volume = Math.max(0.25, metronome && metronome.volume ? metronome.volume : 0.8);
+        iosHtmlAudio.currentTime = 0;
+        const p = iosHtmlAudio.play();
+        if (p && p.catch) p.catch(() => {});
+      } catch (e) { /* ignore */ }
+    }
+
     class PrecisionMetronome {
       constructor() {
         this.audioCtx = null;
@@ -1803,13 +1846,17 @@ const VOICE_WAV_B64 = {
           if (fromGesture) this._createdInGesture = true;
           return this.audioCtx;
         }
-        try {
-          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-          if (!AudioContextClass) {
-            console.warn('AudioContext is suspended or blocked.');
-            return null;
-          }
-          this.audioCtx = new AudioContextClass();
+          try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) {
+              console.warn('AudioContext is suspended or blocked.');
+              return null;
+            }
+            try {
+              this.audioCtx = new AudioContextClass({ latencyHint: 'interactive' });
+            } catch (e) {
+              this.audioCtx = new AudioContextClass();
+            }
           this.masterGain = this.audioCtx.createGain();
           this.masterGain.gain.value = this.volume;
           this.masterGain.connect(this.audioCtx.destination);
@@ -2022,18 +2069,20 @@ const VOICE_WAV_B64 = {
           gain.connect(this._out());
           const peak = this._clickPeak(isAccented, role);
           const playDur = buffer.duration;
-          gain.gain.setValueAtTime(peak, time);
-          gain.gain.setValueAtTime(peak, time + Math.max(0.01, playDur - 0.01));
-          gain.gain.exponentialRampToValueAtTime(0.001, time + playDur);
-          src.start(time);
-          src.stop(time + playDur + 0.02);
+          const now = this.audioCtx.currentTime;
+          const t = (typeof time === 'number' && time > now) ? time : now;
+          gain.gain.setValueAtTime(peak, t);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + playDur);
+          startAudioNode(src, t);
+          stopAudioNode(src, t + playDur + 0.02);
         } catch (err) {
           console.warn('AudioContext is suspended or blocked.', err);
         }
       }
 
       _kickParsedBuffer() {
-        const buf = this.voiceBuffers && this.voiceBuffers.zh && this.voiceBuffers.zh[1];
+        const packs = this.ensureClickBuffers();
+        const buf = packs && packs.digital && packs.digital.beat;
         if (!buf || !this.audioCtx) return;
         try {
           const src = this.audioCtx.createBufferSource();
@@ -2041,12 +2090,33 @@ const VOICE_WAV_B64 = {
           const gain = this.audioCtx.createGain();
           src.connect(gain);
           gain.connect(this._out());
-          gain.gain.value = 0.0008;
-          src.start(0);
-          src.stop(this.audioCtx.currentTime + 0.05);
+          const t = this.audioCtx.currentTime;
+          gain.gain.setValueAtTime(Math.max(0.35, this.volume || 0.8), t);
+          startAudioNode(src, t);
         } catch (err) {
           /* prime only */
         }
+      }
+
+      _startKeepAlive() {
+        this._stopKeepAlive();
+        if (!this.audioCtx) return;
+        try {
+          const osc = this.audioCtx.createOscillator();
+          const g = this.audioCtx.createGain();
+          osc.frequency.value = 20;
+          g.gain.value = 0.00008;
+          osc.connect(g);
+          g.connect(this.audioCtx.destination);
+          startAudioNode(osc, this.audioCtx.currentTime);
+          this._keepAliveOsc = osc;
+        } catch (e) { /* optional */ }
+      }
+
+      _stopKeepAlive() {
+        if (!this._keepAliveOsc) return;
+        try { stopAudioNode(this._keepAliveOsc, this.audioCtx ? this.audioCtx.currentTime : 0); } catch (e) {}
+        this._keepAliveOsc = null;
       }
 
       _scheduleVoice(beatNumber, time, isAccented) {
@@ -2063,14 +2133,16 @@ const VOICE_WAV_B64 = {
 
         const peak = isAccented ? 1.0 : 0.82;
         const playDur = Math.min(buffer.duration, Math.max(0.08, this.secondsPerBeat * 0.9));
-        const fadeStart = time + Math.max(0.04, playDur - 0.03);
+        const now = this.audioCtx.currentTime;
+        const t = (typeof time === 'number' && time > now) ? time : now;
+        const fadeStart = t + Math.max(0.04, playDur - 0.03);
 
-        gain.gain.setValueAtTime(peak, time);
+        gain.gain.setValueAtTime(peak, t);
         gain.gain.setValueAtTime(peak, fadeStart);
-        gain.gain.exponentialRampToValueAtTime(0.001, time + playDur);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + playDur);
 
-        src.start(time);
-        src.stop(time + playDur + 0.02);
+        startAudioNode(src, t);
+        stopAudioNode(src, t + playDur + 0.02);
       }
 
       async start() {
@@ -2083,16 +2155,22 @@ const VOICE_WAV_B64 = {
           return;
         }
 
+        unlockHtmlAudio();
+        if (this.audioCtx.state !== 'running') {
+          try { this.audioCtx.resume(); } catch (err) {
+            console.warn('AudioContext is suspended or blocked.', err);
+          }
+        }
+
+        this.ensureClickBuffers();
+        this._kickParsedBuffer();
+        if (this.isVoiceSound()) this.ensureVoiceBuffers();
+
         const resumePromise = this.audioCtx.state === 'running'
           ? Promise.resolve()
           : this.audioCtx.resume().catch((err) => {
             console.warn('AudioContext is suspended or blocked.', err);
           });
-
-        // Same work as switching to 人声: parse real WAV in this click, before await
-        this.ensureVoiceBuffers();
-        this.ensureClickBuffers();
-        this._kickParsedBuffer();
 
         await resumePromise;
 
@@ -2120,7 +2198,8 @@ const VOICE_WAV_B64 = {
         this.currentBeat = 0;
         this.currentSubIndex = 0;
         this.currentBarInStep = 0;
-        this.nextNoteTime = this.audioCtx.currentTime + 0.03;
+        this.nextNoteTime = this.audioCtx.currentTime;
+        this._startKeepAlive();
         this._scheduler();
         this.timerID = setInterval(() => this._scheduler(), this.lookahead);
         updateAudioUnlockHint();
@@ -2128,6 +2207,7 @@ const VOICE_WAV_B64 = {
 
       stop() {
         this.isPlaying = false;
+        this._stopKeepAlive();
         if (this.timerID) {
           clearInterval(this.timerID);
           this.timerID = null;
@@ -2266,7 +2346,7 @@ const VOICE_WAV_B64 = {
     const metronome = new PrecisionMetronome();
     const tuner = new PitchTuner();
 
-    const AUDIO_UNLOCK_EVENTS = ['click', 'touchstart', 'keydown'];
+    const AUDIO_UNLOCK_EVENTS = ['click', 'touchstart', 'touchend', 'keydown'];
     let audioUnlockBound = false;
 
     function isAudioRunning() {
@@ -2306,6 +2386,7 @@ const VOICE_WAV_B64 = {
     }
 
     async function onFirstAudioGesture() {
+      unlockHtmlAudio();
       if (metronome.audioCtx) await metronome.unlock();
       if (tuner.audioCtx && tuner.audioCtx.state === 'suspended') {
         try { await tuner.audioCtx.resume(); } catch (e) { /* ignore */ }
@@ -2317,16 +2398,36 @@ const VOICE_WAV_B64 = {
     }
 
     function setupAudioUnlock() {
+      const iosHint = document.getElementById('audioIosHint');
+      if (iosHint) iosHint.hidden = !isAppleTouch();
       updateAudioUnlockHint();
       attachAudioUnlockListeners();
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
+        if (metronome.isPlaying && metronome.audioCtx && metronome.audioCtx.state !== 'running') {
+          metronome.audioCtx.resume().catch(() => {});
+          unlockHtmlAudio();
+        }
         updateAudioUnlockHint();
         if (!isAudioRunning()) {
           console.warn('AudioContext is suspended or blocked.');
           attachAudioUnlockListeners();
         }
       });
+    }
+
+    function bindPlayButtonGestures() {
+      const bind = (id, fn) => {
+        const el = document.getElementById(id);
+        if (!el || el.dataset.gestureBound) return;
+        el.dataset.gestureBound = '1';
+        el.addEventListener('touchend', (e) => {
+          e.preventDefault();
+          fn();
+        }, { passive: false });
+      };
+      bind('mainPlayBtn', () => togglePlay());
+      bind('seqPlayBtn', () => togglePlaySequence());
     }
 
     // Tap Tempo variables
@@ -2343,6 +2444,7 @@ const VOICE_WAV_B64 = {
       renderTunerInstrumentBar();
       renderTunerStrings();
       setupAudioUnlock();
+      bindPlayButtonGestures();
 
       // Metronome Callbacks
       metronome.onBeat = (beatIdx, isAccented) => {
